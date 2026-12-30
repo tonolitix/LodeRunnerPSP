@@ -1,9 +1,3 @@
-#ifndef LEVELS_H
-#define LEVELS_H
-
+#pragma once
 #include "game.h"
-
-void levels_init(void);              /* must be called once at program start */
-void levels_get(int index, Level *out);
-
-#endif
+void level_load(int n,int m[H][W]);

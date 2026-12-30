@@ -1,553 +1,149 @@
-#include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <pspkernel.h>
 #include <pspctrl.h>
 #include <pspiofilemgr.h>
+#include <stdlib.h>
 #include "game.h"
-
-#define SAVE_DIR  "ms0:/PSP/GAME/LodeRunnerPSP"
-#define SAVE_PATH SAVE_DIR "/save.dat"
-
-#define PLAYER_SPEED   1.2f
-#define ENEMY_SPEED    0.9f
-#define GRAVITY        0.35f
-#define MAX_FALL_SPEED 4.0f
-#define CLIMB_SPEED    1.0f
-
-static int tile_at(Game *g, int cx, int cy) {
-    if (cx < 0 || cx >= GRID_COLS || cy < 0 || cy >= GRID_ROWS) return TILE_SOLID;
-    return g->grid[cy][cx];
+#include "levels.h"
+#include "audio.h"
+#define SAVE "ms0:/PSP/GAME/LodeRunnerPSP/save.dat"
+int map[H][W],hole[H][W],ne,lives,level,record,left,state,sel;
+Actor pl,en[6];
+static int tick;
+int T(int c,int r){
+ if(c<0||c>=W||r>=H)return 2;
+ if(r<0||hole[r][c])return 0;
+ return map[r][c]==8?(left?0:3):map[r][c];
 }
-
-static void set_tile(Game *g, int cx, int cy, int t) {
-    if (cx < 0 || cx >= GRID_COLS || cy < 0 || cy >= GRID_ROWS) return;
-    g->grid[cy][cx] = (char)t;
+static int solid(int c,int r){int t=T(c,r);return t==1||t==2||t==7;}
+static int wall(int c,int r){return solid(c,r)||T(c,r)==5;}
+static int head(int c,int r){
+ for(int i=0;i<ne;i++)if(en[i].trap&&en[i].x/16==c&&en[i].y/16==r)return 1;
+ return 0;
 }
-
-static int is_solid_ground(int t) {
-    /* tiles an entity can stand on (not fall through) */
-    return (t == TILE_BRICK || t == TILE_SOLID || t == TILE_LADDER ||
-            t == TILE_GOLD_BURIED || t == TILE_EXIT_LADDER);
+static int held_up(int c,int r){return T(c,r)==3||T(c,r)==4||solid(c,r+1)||T(c,r+1)==3||head(c,r+1);}
+static void step(Actor*a,int dx,int dy){
+ int c=(a->x+8)/16,r=(a->y+8)/16,ay=a->y%16==0;
+ int ladder=T(c,r)==3||(!ay&&T(c,(a->y+15)/16)==3);
+ if((a->fall&&!ay)||(ay&&!held_up(c,r))||(!ay&&!ladder)){a->fall=1;a->x=c*16;a->y++;return;}
+ a->fall=0;
+ if(dy){
+  int ok=dy<0?ladder&&(!ay||!wall(c,r-1)):!ay||(!wall(c,r+1)&&(T(c,r+1)==3||T(c,r)==3||T(c,r)==4));
+  if(ok){
+   if(a->x!=c*16)a->x+=a->x<c*16?1:-1;
+   else{if(dy>0&&T(c,r)==4)a->fall=1;a->y+=dy;if(a->y<0)a->y=0;a->anim++;}
+   return;
+  }
+ }
+ if(dx){
+  a->face=dx;
+  if(!ay){a->y+=a->y<r*16?1:-1;return;}
+  int n=a->x+dx;
+  if(n>=0&&n<=(W-1)*16&&!wall(dx>0?(n+15)/16:n/16,r)){a->x=n;a->anim++;}
+ }
 }
-
-static int is_climbable(int t) {
-    return (t == TILE_LADDER || t == TILE_EXIT_LADDER);
+static void load(void){
+ level_load(level,map);
+ left=0;
+ for(int r=0;r<H;r++)for(int c=0;c<W;c++){hole[r][c]=0;if(map[r][c]==6||map[r][c]==7)left++;}
+ pl=(Actor){.x=13*16,.y=14*16,.face=1};
+ ne=2+(level-1)/20;if(ne>6)ne=6;
+ for(int i=0;i<ne;i++)en[i]=(Actor){.x=(2+i*9%24)*16,.y=(2+3*(i%3))*16,.face=1};
 }
-
-static int cell_x(float px) { return (int)(px / TILE_SIZE); }
-static int cell_y(float py) { return (int)(py / TILE_SIZE); }
-
-/* ---------- Save / Load ---------- */
-
-void game_load_record(Game *g) {
-    g->record_level = 0;
-    SceUID fd = sceIoOpen(SAVE_PATH, PSP_O_RDONLY, 0777);
-    if (fd < 0) return;
-    int rec = 0;
-    if (sceIoRead(fd, &rec, sizeof(rec)) == (int)sizeof(rec)) {
-        if (rec >= 0 && rec < TOTAL_LEVELS) g->record_level = rec;
-    }
-    sceIoClose(fd);
+static int max_lives(void){return level<=20?5:level<=50?4:3;}
+static void save(void){
+ sceIoMkdir("ms0:/PSP/GAME/LodeRunnerPSP",0777);
+ int f=sceIoOpen(SAVE,PSP_O_WRONLY|PSP_O_CREAT|PSP_O_TRUNC,0777);
+ if(f>=0){sceIoWrite(f,&record,4);sceIoClose(f);}
 }
-
-void game_save_record(Game *g) {
-    sceIoMkdir(SAVE_DIR, 0777);
-    SceUID fd = sceIoOpen(SAVE_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (fd < 0) return;
-    sceIoWrite(fd, &g->record_level, sizeof(g->record_level));
-    sceIoClose(fd);
+void game_init(void){
+ int f=sceIoOpen(SAVE,PSP_O_RDONLY,0);
+ if(f>=0){sceIoRead(f,&record,4);sceIoClose(f);}
+ if(record<0||record>100)record=0;
 }
-
-/* ---------- Setup ---------- */
-
-void game_init(Game *g) {
-    memset(g, 0, sizeof(*g));
-    g->state = STATE_MENU;
-    g->current_level = 0;
-    game_load_record(g);
+static void die(void){
+ if(--lives<=0){audio_play(SND_OVER);lives=max_lives();}else audio_play(SND_DIE);
+ load();
 }
-
-static void spawn_entity(Entity *e, int gx, int gy) {
-    memset(e, 0, sizeof(*e));
-    e->x = (float)(gx * TILE_SIZE);
-    e->y = (float)(gy * TILE_SIZE);
-    e->facing = 1;
-    e->alive = 1;
-    e->pit_hole_idx = -1;
+static void respawn(Actor*e){
+ int c;
+ do c=rand()%W;while(T(c,2));
+ e->x=c*16;e->y=32;e->trap=e->out=e->fall=0;
 }
-
-void game_start_level(Game *g, int level_index) {
-    if (level_index < 0) level_index = 0;
-    if (level_index >= TOTAL_LEVELS) level_index = TOTAL_LEVELS - 1;
-
-    Level lvl;
-    levels_get(level_index, &lvl);
-
-    g->current_level = level_index;
-    g->ticks = 0;
-    g->num_holes = 0;
-    g->exit_open = 0;
-    g->gold_total = 0;
-    g->gold_collected = 0;
-
-    for (int y = 0; y < GRID_ROWS; y++) {
-        for (int x = 0; x < GRID_COLS; x++) {
-            int t = lvl.rows[y][x] - '0';
-            g->grid[y][x] = (char)t;
-            if (t == TILE_GOLD || t == TILE_GOLD_BURIED) g->gold_total++;
-        }
-    }
-
-    spawn_entity(&g->player, lvl.player_start_x, lvl.player_start_y);
-
-    g->num_enemies = lvl.num_enemies;
-    for (int i = 0; i < g->num_enemies; i++) {
-        spawn_entity(&g->enemies[i], lvl.enemy_start_x[i], lvl.enemy_start_y[i]);
-    }
-
-    for (int i = 0; i < MAX_DIGHOLES; i++) {
-        g->holes[i].timer = -1;
-        g->holes[i].trapped_enemy = -1;
-    }
-
-    g->state = STATE_PLAYING;
+static void think(Actor*e,int*dx,int*dy){
+ int c=(e->x+8)/16,r=(e->y+8)/16,pc=(pl.x+8)/16,pr=(pl.y+8)/16,best=999,goal=pc;
+ if(pr!=r)for(int s=-1;s<=1;s+=2)for(int k=c;k>=0&&k<W&&!wall(k,r);k+=s){
+  int ok=pr<r?T(k,r)==3:!wall(k,r+1);
+  int d=abs(k-c)+abs(k-pc)/4;
+  if(ok&&d<best){best=d;goal=k;}
+  if(!held_up(k,r))break;
+ }
+ if(pr!=r&&best<999&&abs(e->x-goal*16)<2){*dy=pr<r?-1:1;return;}
+ if(e->y%16&&T(c,r)==3){*dy=e->move?e->move:-1;return;}
+ *dx=goal*16>e->x?1:goal*16<e->x?-1:0;
 }
-
-/* ---------- Dig holes ---------- */
-
-static DigHole *find_hole_at(Game *g, int cx, int cy) {
-    for (int i = 0; i < g->num_holes; i++) {
-        if (g->holes[i].timer >= 0 && g->holes[i].x == cx && g->holes[i].y == cy)
-            return &g->holes[i];
-    }
-    return NULL;
+static void enemy(Actor*e){
+ int c=(e->x+8)/16,r=(e->y+8)/16;
+ if(e->trap){if(!--e->trap)e->out=32;return;}
+ if(e->out){
+  if(e->out>16){e->y--;e->out--;return;}
+  if(e->out==16){e->face=pl.x>e->x?1:-1;if(wall(c+e->face,r))e->face=-e->face;}
+  if(!wall(c+e->face,r)||e->out<16)e->x+=e->face;
+  e->out--;return;
+ }
+ if(hole[r][c]&&e->y%16==0){
+  e->trap=150;e->fall=0;e->x=c*16;
+  if(e->gold&&T(c,r-1)==0){map[r-1][c]=6;e->gold=0;e->cd=300;}
+  return;
+ }
+ if(tick%8<5){
+  int dx=0,dy=0;
+  think(e,&dx,&dy);
+  if(dy)e->move=dy;
+  step(e,dx,dy);
+ }
+ c=(e->x+8)/16;r=(e->y+8)/16;
+ if(e->cd)e->cd--;
+ if(!e->gold&&!e->cd&&T(c,r)==6&&map[r+1][c]!=5){map[r][c]=0;e->gold=1;e->cd=300+rand()%300;}
+ else if(e->gold&&!e->cd&&e->y%16==0&&T(c,r)==0&&solid(c,r+1)){map[r][c]=6;e->gold=0;e->cd=120;}
 }
-
-static void dig_tile(Game *g, int cx, int cy) {
-    if (cx < 0 || cx >= GRID_COLS || cy < 0 || cy >= GRID_ROWS) return;
-    if (g->grid[cy][cx] != TILE_BRICK) return;
-    if (find_hole_at(g, cx, cy)) return;
-
-    int idx = -1;
-    for (int i = 0; i < MAX_DIGHOLES; i++) {
-        if (g->holes[i].timer < 0) { idx = i; break; }
-    }
-    if (idx < 0) return;
-
-    g->holes[idx].x = cx;
-    g->holes[idx].y = cy;
-    g->holes[idx].timer = DIG_REGEN_TICKS;
-    g->holes[idx].orig_tile = TILE_BRICK;
-    g->holes[idx].trapped_enemy = -1;
-    if (idx >= g->num_holes) g->num_holes = idx + 1;
-
-    set_tile(g, cx, cy, TILE_EMPTY);
+static void play(unsigned held,unsigned hit){
+ int c=(pl.x+8)/16,r=(pl.y+8)/16;
+ tick++;
+ if(pl.dig)pl.dig--;
+ else{
+  int tc=c+pl.face,t=T(tc,r+1),a=T(tc,r);
+  if((hit&PSP_CTRL_TRIANGLE)&&!pl.fall&&pl.y%16==0&&(t==1||t==7)&&(a==0||a==3||a==6)){
+   if(t==7)map[r+1][tc]=6;else hole[r+1][tc]=270;
+   pl.x=c*16;pl.dig=15;audio_play(SND_DIG);
+  }else step(&pl,held&PSP_CTRL_LEFT?-1:held&PSP_CTRL_RIGHT?1:0,held&PSP_CTRL_UP?-1:held&PSP_CTRL_DOWN?1:0);
+ }
+ c=(pl.x+8)/16;r=(pl.y+8)/16;
+ if(T(c,r)==6&&(map[r+1][c]!=5||pl.fall)){
+  map[r][c]=0;
+  audio_play(--left?SND_GOLD:SND_EXIT);
+ }
+ for(int i=0;i<ne;i++){
+  enemy(&en[i]);
+  if(!en[i].trap&&abs(en[i].x-pl.x)<10&&abs(en[i].y-pl.y)<10){die();return;}
+ }
+ for(int y=0;y<H;y++)for(int x=0;x<W;x++)if(hole[y][x]&&!--hole[y][x]){
+  audio_play(SND_DIG);
+  for(int i=0;i<ne;i++)if((en[i].x+8)/16==x&&(en[i].y+8)/16==y)respawn(&en[i]);
+  if((pl.x+8)/16==x&&(pl.y+8)/16==y){die();return;}
+ }
+ if(!left&&pl.y<=0){
+  if(level>record){record=level;save();}
+  if(level<100){level++;lives=max_lives();load();}else state=0;
+ }
 }
-
-/* returns 1 if level should restart because player got trapped in regen */
-static int update_holes(Game *g) {
-    int player_cx = cell_x(g->player.x + TILE_SIZE / 2);
-    int player_cy = cell_y(g->player.y + TILE_SIZE / 2);
-
-    for (int i = 0; i < g->num_holes; i++) {
-        DigHole *h = &g->holes[i];
-        if (h->timer < 0) continue;
-        h->timer--;
-        if (h->timer <= 0) {
-            /* regen: check for trapped occupants first */
-            int player_inside = (player_cx == h->x && player_cy == h->y && g->player.in_pit);
-            int enemy_inside_idx = -1;
-            for (int e = 0; e < g->num_enemies; e++) {
-                if (g->enemies[e].alive && g->enemies[e].in_pit &&
-                    g->enemies[e].pit_hole_idx == i) {
-                    enemy_inside_idx = e;
-                    break;
-                }
-            }
-            set_tile(g, h->x, h->y, TILE_BRICK);
-            h->timer = -1;
-
-            if (player_inside) {
-                return 1; /* restart level */
-            }
-            if (enemy_inside_idx >= 0) {
-                Entity *en = &g->enemies[enemy_inside_idx];
-                /* enemy dies, respawns at top of level */
-                int rx = 1, ry = 1;
-                /* find first empty-ish cell near top row */
-                for (int yy = 0; yy < GRID_ROWS; yy++) {
-                    int found = 0;
-                    for (int xx = 0; xx < GRID_COLS; xx++) {
-                        if (g->grid[yy][xx] == TILE_EMPTY ||
-                            g->grid[yy][xx] == TILE_LADDER) {
-                            rx = xx; ry = yy; found = 1; break;
-                        }
-                    }
-                    if (found) break;
-                }
-                spawn_entity(en, rx, ry);
-            }
-        }
-    }
-    return 0;
-}
-
-/* ---------- Physics helper ---------- */
-
-static int standing_on_ground(Game *g, Entity *e) {
-    int cx = cell_x(e->x + TILE_SIZE / 2);
-    int cy_below = cell_y(e->y + TILE_SIZE); /* cell just below feet */
-    int t_below = tile_at(g, cx, cy_below);
-    int cy_here = cell_y(e->y);
-    int t_here = tile_at(g, cx, cy_here);
-
-    if (is_climbable(t_here) || tile_at(g, cx, cy_here) == TILE_POLE) return 1;
-    if (t_below == TILE_PHANTOM) return 0; /* falls through */
-    return is_solid_ground(t_below) || t_below == TILE_GOLD || t_below == TILE_GOLD_BURIED;
-}
-
-static int on_pole(Game *g, Entity *e) {
-    int cx = cell_x(e->x + TILE_SIZE / 2);
-    int cy = cell_y(e->y);
-    return tile_at(g, cx, cy) == TILE_POLE;
-}
-
-static int on_ladder(Game *g, Entity *e) {
-    int cx = cell_x(e->x + TILE_SIZE / 2);
-    int cy = cell_y(e->y + TILE_SIZE / 2);
-    return is_climbable(tile_at(g, cx, cy));
-}
-
-/* collect gold at entity's current cell; respects phantom-block fall rule */
-static void try_collect_gold(Game *g, Entity *e, int is_player) {
-    int cx = cell_x(e->x + TILE_SIZE / 2);
-    int cy = cell_y(e->y + TILE_SIZE / 2);
-    int t = tile_at(g, cx, cy);
-    if (t != TILE_GOLD) return;
-
-    int below = tile_at(g, cx, cy + 1);
-    if (below == TILE_PHANTOM) {
-        /* must be falling onto it from above */
-        if (!(e->is_falling && e->vy > 0)) return;
-    }
-
-    set_tile(g, cx, cy, TILE_EMPTY);
-    if (is_player) {
-        g->gold_collected++;
-    } else {
-        e->carrying_gold = 1;
-    }
-
-    if (g->gold_collected >= g->gold_total) {
-        g->exit_open = 1;
-        for (int y = 0; y < GRID_ROWS; y++)
-            for (int x = 0; x < GRID_COLS; x++)
-                if (g->grid[y][x] == TILE_EXIT_LADDER) {
-                    /* already marked as exit ladder tile, becomes walkable via is_climbable */
-                }
-    }
-}
-
-/* drop carried gold when enemy falls into a pit */
-static void enemy_drop_gold_if_trapped(Game *g, Entity *e) {
-    if (e->carrying_gold && e->in_pit) {
-        int cx = cell_x(e->x + TILE_SIZE / 2);
-        int cy = cell_y(e->y + TILE_SIZE / 2);
-        if (tile_at(g, cx, cy) == TILE_EMPTY) {
-            set_tile(g, cx, cy, TILE_GOLD);
-            g->gold_total++; /* re-counted, keeps exit condition consistent */
-        }
-        e->carrying_gold = 0;
-    }
-}
-
-/* ---------- Player update ---------- */
-
-static void update_player(Game *g, unsigned int buttons, unsigned int pressed) {
-    Entity *p = &g->player;
-    if (!p->alive) return;
-
-    if (p->in_pit) {
-        /* can still move within pit minimally but essentially stuck; player cannot escape pit here
-           (only enemies climb out after timer). To keep game winnable we don't trap player long-term:
-           pit only occurs if player stood on a dug hole tile before brick regen, handled in update_holes. */
-        p->anim = ANIM_FALL;
-        return;
-    }
-
-    int moving_x = 0;
-    p->on_ladder = on_ladder(g, p);
-    p->on_pole = on_pole(g, p);
-
-    if (buttons & PSP_CTRL_LEFT) {
-        p->vx = -PLAYER_SPEED;
-        p->facing = -1;
-        moving_x = 1;
-    } else if (buttons & PSP_CTRL_RIGHT) {
-        p->vx = PLAYER_SPEED;
-        p->facing = 1;
-        moving_x = 1;
-    } else {
-        p->vx = 0;
-    }
-
-    int grounded = standing_on_ground(g, p);
-
-    if (p->on_ladder) {
-        if (buttons & PSP_CTRL_UP) {
-            p->vy = -CLIMB_SPEED;
-            p->anim = ANIM_CLIMB;
-        } else if (buttons & PSP_CTRL_DOWN) {
-            p->vy = CLIMB_SPEED;
-            p->anim = ANIM_CLIMB;
-        } else {
-            p->vy = 0;
-            if (moving_x) p->anim = ANIM_RUN; else p->anim = ANIM_IDLE;
-        }
-        p->is_falling = 0;
-    } else if (p->on_pole) {
-        p->vy = 0;
-        if (buttons & PSP_CTRL_DOWN) {
-            p->vy = GRAVITY; /* drop off pole */
-            p->on_pole = 0;
-        } else {
-            if (moving_x) p->anim = ANIM_RUN; else p->anim = ANIM_IDLE;
-        }
-        p->is_falling = 0;
-    } else if (grounded) {
-        p->vy = 0;
-        p->is_falling = 0;
-        /* DOWN to drop through ladder-top / ledge edge */
-        if ((pressed & PSP_CTRL_DOWN)) {
-            int cx = cell_x(p->x + TILE_SIZE / 2);
-            int cy = cell_y(p->y + TILE_SIZE);
-            int t_below = tile_at(g, cx, cy);
-            if (t_below == TILE_EMPTY || is_climbable(tile_at(g, cx, cell_y(p->y)))) {
-                p->is_falling = 1;
-                p->vy = GRAVITY;
-            }
-        }
-        if (moving_x) p->anim = ANIM_RUN; else p->anim = ANIM_IDLE;
-    } else {
-        /* falling */
-        p->vy += GRAVITY;
-        if (p->vy > MAX_FALL_SPEED) p->vy = MAX_FALL_SPEED;
-        p->is_falling = 1;
-        p->anim = ANIM_FALL;
-    }
-
-    if (pressed & PSP_CTRL_TRIANGLE) {
-        int dx = p->facing;
-        int cx = cell_x(p->x + TILE_SIZE / 2) + dx;
-        int cy = cell_y(p->y + TILE_SIZE / 2) + 1;
-        dig_tile(g, cx, cy);
-        p->anim = ANIM_DIG;
-    }
-
-    /* integrate position with simple per-axis collision against field bounds */
-    float nx = p->x + p->vx;
-    float ny = p->y + p->vy;
-
-    if (nx < 0) nx = 0;
-    if (nx > (GRID_COLS - 1) * TILE_SIZE) nx = (GRID_COLS - 1) * TILE_SIZE;
-    if (ny < 0) ny = 0;
-    if (ny > (GRID_ROWS - 1) * TILE_SIZE) ny = (GRID_ROWS - 1) * TILE_SIZE;
-
-    p->x = nx;
-    p->y = ny;
-
-    try_collect_gold(g, p, 1);
-
-    /* check falling into dig hole -> in_pit */
-    int cx = cell_x(p->x + TILE_SIZE / 2);
-    int cy = cell_y(p->y + TILE_SIZE / 2);
-    DigHole *h = find_hole_at(g, cx, cy);
-    if (h && p->is_falling) {
-        p->in_pit = 1;
-    } else if (!h) {
-        p->in_pit = 0;
-    }
-
-    /* exit check */
-    if (g->exit_open && is_climbable(tile_at(g, cx, cy)) &&
-        tile_at(g, cx, cy) == TILE_EXIT_LADDER && cy == 0) {
-        g->state = STATE_LEVEL_COMPLETE;
-        if (g->current_level > g->record_level) {
-            g->record_level = g->current_level;
-            game_save_record(g);
-        }
-    }
-}
-
-/* ---------- Enemy AI ---------- */
-
-static void update_enemy(Game *g, Entity *e, int idx) {
-    if (!e->alive) return;
-
-    if (e->in_pit) {
-        e->pit_timer--;
-        e->anim = ANIM_FALL;
-        if (e->pit_timer <= 0) {
-            /* climb out to a free adjacent cell above */
-            int cx = cell_x(e->x + TILE_SIZE / 2);
-            int cy = cell_y(e->y + TILE_SIZE / 2);
-            if (tile_at(g, cx, cy - 1) == TILE_EMPTY) {
-                e->y -= TILE_SIZE;
-                e->in_pit = 0;
-                e->pit_hole_idx = -1;
-            } else {
-                e->pit_timer = 30; /* retry shortly */
-            }
-        }
-        return;
-    }
-
-    Entity *p = &g->player;
-    int ex = cell_x(e->x + TILE_SIZE / 2);
-    int ey = cell_y(e->y + TILE_SIZE / 2);
-    int px = cell_x(p->x + TILE_SIZE / 2);
-    int py = cell_y(p->y + TILE_SIZE / 2);
-
-    int grounded = standing_on_ground(g, e);
-    int ladder_here = on_ladder(g, e);
-    int pole_here = on_pole(g, e);
-
-    e->vx = 0;
-
-    if (ladder_here && ey != py) {
-        e->vy = (py < ey) ? -CLIMB_SPEED : CLIMB_SPEED;
-        e->anim = ANIM_CLIMB;
-    } else if (pole_here) {
-        e->vy = 0;
-        if (ex < px) { e->vx = ENEMY_SPEED; e->facing = 1; }
-        else if (ex > px) { e->vx = -ENEMY_SPEED; e->facing = -1; }
-        e->anim = ANIM_RUN;
-    } else if (grounded) {
-        e->vy = 0;
-        if (ex < px) { e->vx = ENEMY_SPEED; e->facing = 1; }
-        else if (ex > px) { e->vx = -ENEMY_SPEED; e->facing = -1; }
-        e->is_falling = 0;
-        e->anim = (e->vx != 0) ? ANIM_RUN : ANIM_IDLE;
-    } else {
-        e->vy += GRAVITY;
-        if (e->vy > MAX_FALL_SPEED) e->vy = MAX_FALL_SPEED;
-        e->is_falling = 1;
-        e->anim = ANIM_FALL;
-    }
-
-    float nx = e->x + e->vx;
-    float ny = e->y + e->vy;
-    if (nx < 0) nx = 0;
-    if (nx > (GRID_COLS - 1) * TILE_SIZE) nx = (GRID_COLS - 1) * TILE_SIZE;
-    if (ny < 0) ny = 0;
-    if (ny > (GRID_ROWS - 1) * TILE_SIZE) ny = (GRID_ROWS - 1) * TILE_SIZE;
-    e->x = nx;
-    e->y = ny;
-
-    try_collect_gold(g, e, 0);
-
-    int cx = cell_x(e->x + TILE_SIZE / 2);
-    int cy = cell_y(e->y + TILE_SIZE / 2);
-    DigHole *h = find_hole_at(g, cx, cy);
-    if (h && e->is_falling) {
-        e->in_pit = 1;
-        e->pit_timer = ENEMY_ESCAPE_TICKS;
-        e->pit_hole_idx = (int)(h - g->holes);
-        enemy_drop_gold_if_trapped(g, e);
-    }
-}
-
-/* ---------- Collision between player and enemies ---------- */
-
-static int enemy_in_any_pit_at(Game *g, int ex, int ey, int *who) {
-    for (int i = 0; i < g->num_enemies; i++) {
-        Entity *e = &g->enemies[i];
-        if (e->alive && e->in_pit &&
-            cell_x(e->x + TILE_SIZE / 2) == ex && cell_y(e->y + TILE_SIZE / 2) == ey) {
-            if (who) *who = i;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static void check_player_enemy_collision(Game *g) {
-    Entity *p = &g->player;
-    int px = cell_x(p->x + TILE_SIZE / 2);
-    int py = cell_y(p->y + TILE_SIZE / 2);
-
-    for (int i = 0; i < g->num_enemies; i++) {
-        Entity *e = &g->enemies[i];
-        if (!e->alive) continue;
-        int ex = cell_x(e->x + TILE_SIZE / 2);
-        int ey = cell_y(e->y + TILE_SIZE / 2);
-
-        if (ex == px && ey == py) {
-            if (e->in_pit) {
-                /* player runs over trapped enemy's head: allowed, no death */
-                continue;
-            }
-            /* touch -> restart level */
-            game_start_level(g, g->current_level);
-            return;
-        }
-    }
-}
-
-/* ---------- Public update ---------- */
-
-void game_update(Game *g, unsigned int buttons, unsigned int pressed) {
-    switch (g->state) {
-        case STATE_MENU:
-            if (pressed & PSP_CTRL_CROSS) {
-                game_start_level(g, g->record_level);
-            }
-            return;
-
-        case STATE_PAUSED:
-            if (pressed & PSP_CTRL_UP) g->pause_sel = (g->pause_sel + 2) % 3;
-            if (pressed & PSP_CTRL_DOWN) g->pause_sel = (g->pause_sel + 1) % 3;
-            if (pressed & PSP_CTRL_CROSS) {
-                if (g->pause_sel == 0) g->state = STATE_PLAYING;
-                else if (g->pause_sel == 1) game_start_level(g, g->current_level);
-                else { g->state = STATE_MENU; }
-            }
-            if (pressed & PSP_CTRL_START) g->state = STATE_PLAYING;
-            return;
-
-        case STATE_LEVEL_COMPLETE:
-            if (pressed & PSP_CTRL_CROSS) {
-                if (g->current_level + 1 < TOTAL_LEVELS)
-                    game_start_level(g, g->current_level + 1);
-                else
-                    g->state = STATE_MENU;
-            }
-            return;
-
-        case STATE_GAME_OVER:
-            if (pressed & PSP_CTRL_CROSS) g->state = STATE_MENU;
-            return;
-
-        case STATE_PLAYING:
-            if (pressed & PSP_CTRL_START) {
-                g->state = STATE_PAUSED;
-                g->pause_sel = 0;
-                return;
-            }
-            break;
-    }
-
-    g->ticks++;
-
-    update_player(g, buttons, pressed);
-    for (int i = 0; i < g->num_enemies; i++) update_enemy(g, &g->enemies[i], i);
-
-    if (update_holes(g)) {
-        /* player trapped in regenerating hole */
-        game_start_level(g, g->current_level);
-        return;
-    }
-
-    check_player_enemy_collision(g);
+void game_update(unsigned held,unsigned hit){
+ if(state==0){
+  if(hit&PSP_CTRL_CROSS){level=record<100?record+1:100;lives=max_lives();load();state=1;}
+ }else if(state==1){
+  if(hit&PSP_CTRL_START){state=2;sel=0;}else play(held,hit);
+ }else{
+  if(hit&PSP_CTRL_UP)sel=(sel+2)%3;
+  if(hit&PSP_CTRL_DOWN)sel=(sel+1)%3;
+  if(hit&PSP_CTRL_START)state=1;
+  if(hit&PSP_CTRL_CROSS){if(sel==1)die();state=sel==2?0:1;}
+ }
 }
